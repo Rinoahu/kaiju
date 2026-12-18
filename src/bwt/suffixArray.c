@@ -172,6 +172,10 @@ suffixArray *init_suffixArray(SEQstruct *ss, int chpt_exp) {
   s->sa=NULL;
   s->seqTermOrder=NULL;
   s->seqlengths=NULL;
+  s->ids=NULL;
+  s->ids_blob=NULL;
+  s->ids_off=NULL;
+  s->ids_blob_len=0;
 
   return s;
 }
@@ -245,12 +249,16 @@ static inline char *readString(FILE *fp) {
   uchar ul;
   int l;
   char *str;
-  fread(&ul,sizeof(uchar),1,fp);
+  if (fread(&ul,sizeof(uchar),1,fp)!=1) goto fail;
   l = ul;
   str = malloc((l+1)*sizeof(char));
-  fread(str,sizeof(char),l,fp);
+  if (!str) goto fail;
+  if (fread(str,sizeof(char),l,fp)!=(size_t)l) { free(str); goto fail; }
   str[l]='\0';
   return str;
+fail:
+  fprintf(stderr,"Error: suffix array file is truncated or corrupt\n");
+  exit(EXIT_FAILURE);
 }
 
 
@@ -278,37 +286,153 @@ void write_suffixArray_header(suffixArray *s, FILE *fp) {
 
 
 
-/* Read SA  */
+/* Read SA. Exits the program on any error (like the other loader paths). */
 suffixArray *read_suffixArray_header(FILE *fp) {
   int i;
-  suffixArray *s = (suffixArray*)malloc(sizeof(suffixArray));
+  suffixArray *s = (suffixArray*)calloc(1,sizeof(suffixArray));
 
-  fread(&(s->len),sizeof(IndexType),1,fp);
-  fread(&(s->ncheck),sizeof(IndexType),1,fp);
-  fread(&(s->chpt_exp),sizeof(int),1,fp);
-  fread(&(s->nbytes),sizeof(int),1,fp);
-  fread(&(s->sbits),sizeof(int),1,fp);
-  fread(&(s->pbits),sizeof(int),1,fp);
-  fread(&(s->mask),sizeof(long),1,fp);
-  fread(&(s->check),sizeof(long),1,fp);
+  #define SA_READ(dst, sz) \
+    if (fread((dst),(sz),1,fp)!=1) goto fail;
+  SA_READ(&s->len, sizeof(IndexType));
+  SA_READ(&s->ncheck, sizeof(IndexType));
+  SA_READ(&s->chpt_exp, sizeof(int));
+  SA_READ(&s->nbytes, sizeof(int));
+  SA_READ(&s->sbits, sizeof(int));
+  SA_READ(&s->pbits, sizeof(int));
+  SA_READ(&s->mask, sizeof(long));
+  SA_READ(&s->check, sizeof(long));
+  SA_READ(&s->nseq, sizeof(int));
+  #undef SA_READ
 
-  fread(&(s->nseq),sizeof(int),1,fp);
-  s->ids = (char **)malloc(s->nseq*sizeof(char*));
+  if (s->len < 0 || s->ncheck < 0 || s->nseq < 0) goto fail;
+  if (s->chpt_exp < 0 || s->chpt_exp > 30) goto fail;
+  if (s->nbytes < 1 || s->nbytes > 16) goto fail;
+  if (s->sbits < 0 || s->sbits > 63) goto fail;
+  if (s->pbits < 0 || s->pbits > 63) goto fail;
+
+  s->ids = (char **)malloc((size_t)s->nseq*sizeof(char*));
+  if (!s->ids && s->nseq > 0) goto fail;
   for (i=0; i<s->nseq;++i) s->ids[i] = readString(fp);
-  s->seqTermOrder = (int *)malloc(s->nseq*sizeof(int));
-  fread(s->seqTermOrder,sizeof(int),s->nseq,fp);  
-  s->seqlengths = (IndexType *)malloc(s->nseq*sizeof(IndexType));
-  fread(s->seqlengths,sizeof(IndexType),s->nseq,fp);
-
-  //  s->sa = (uchar *)malloc(s->ncheck*s->nbytes*sizeof(uchar));
-  //  fread(s->sa,sizeof(uchar),s->ncheck*s->nbytes,fp);
+  s->seqTermOrder = (int *)malloc((size_t)s->nseq*sizeof(int));
+  if (!s->seqTermOrder && s->nseq > 0) goto fail;
+  if (fread(s->seqTermOrder,sizeof(int),s->nseq,fp)!=(size_t)s->nseq) goto fail;
+  s->seqlengths = (IndexType *)malloc((size_t)s->nseq*sizeof(IndexType));
+  if (!s->seqlengths && s->nseq > 0) goto fail;
+  if (fread(s->seqlengths,sizeof(IndexType),s->nseq,fp)!=(size_t)s->nseq) goto fail;
 
   s->sa = NULL;
   s->maxlength=0;
   s->hash=NULL;
   s->hash_step=0;
+  s->ids_blob=NULL;
+  s->ids_off=NULL;
+  s->ids_blob_len=0;
 
   return s;
+
+fail:
+  free_suffixArray(s);
+  fprintf(stderr, "Error: suffix array file is truncated or corrupt\n");
+  exit(EXIT_FAILURE);
+}
+
+/* Free the parts of a suffixArray that are heap-allocated.
+   Note: in mmap mode, s->sa and s->ids_blob point into the mapping and are
+   NOT freed. */
+void free_suffixArray(suffixArray *s) {
+  int i;
+  if (!s) return;
+  if (s->ids) {
+    for (i=0; i<s->nseq; ++i) free(s->ids[i]);
+    free(s->ids);
+  }
+  free(s->seqTermOrder);
+  free(s->seqlengths);
+  if (s->ids_blob == NULL) free(s->sa);  /* sa only malloc'd in classic mode */
+  free(s->ids_off);
+  free(s);
+}
+
+/* Sanity limits for the numbers in the file, so a corrupt file cannot
+   trigger an absurd allocation. chpt_exp is ~5 for real databases. */
+#define SA_MAX_CHPT_EXP 30
+#define SA_MAX_NBITS    63
+
+/* Read the suffix array section (and the ids blob preceding the SA
+   checkpoints) out of a memory-mapped file. The checkpoint blob and the
+   id strings are used in-place in the mapping; only small per-sequence
+   arrays (seqTermOrder, seqlengths, ids offsets) are copied. */
+suffixArray *read_suffixArray_mmap(MapCursor *cur) {
+  int i;
+  suffixArray *s = (suffixArray *)calloc(1,sizeof(suffixArray));
+
+  if (map_read(&s->len,cur,sizeof(IndexType))) goto fail;
+  if (map_read(&s->ncheck,cur,sizeof(IndexType))) goto fail;
+  if (map_read(&s->chpt_exp,cur,sizeof(int))) goto fail;
+  if (map_read(&s->nbytes,cur,sizeof(int))) goto fail;
+  if (map_read(&s->sbits,cur,sizeof(int))) goto fail;
+  if (map_read(&s->pbits,cur,sizeof(int))) goto fail;
+  if (map_read(&s->mask,cur,sizeof(long))) goto fail;
+  if (map_read(&s->check,cur,sizeof(long))) goto fail;
+  if (map_read(&s->nseq,cur,sizeof(int))) goto fail;
+
+  /* Sanity-check the values before allocating anything derived from them */
+  if (s->len < 0 || s->ncheck < 0 || s->nseq < 0) goto fail;
+  if (s->chpt_exp < 0 || s->chpt_exp > SA_MAX_CHPT_EXP) goto fail;
+  if (s->nbytes < 1 || s->nbytes > 16) goto fail;
+  if (s->sbits < 0 || s->sbits > SA_MAX_NBITS) goto fail;
+  if (s->pbits < 0 || s->pbits > SA_MAX_NBITS) goto fail;
+  /* every sequence needs at least 1 byte for its id in the blob */
+  if ((size_t)s->nseq > cur->size - cur->off) goto fail;
+
+  /* ids blob: sequence of [1-byte length][length bytes], not NUL-terminated */
+  {
+    size_t ids_start = cur->off;
+    size_t off = ids_start;
+    s->ids_off = (size_t *)malloc((size_t)s->nseq*sizeof(size_t));
+    if (!s->ids_off && s->nseq > 0) goto fail;
+    for (i=0; i<s->nseq; ++i) {
+      unsigned char l;
+      if (off >= cur->size) goto fail;
+      l = cur->base[off];
+      if (off + 1 + (size_t)l > cur->size) goto fail;
+      s->ids_off[i] = off - ids_start;  /* offset relative to blob start */
+      off += 1 + (size_t)l;
+    }
+    cur->off = off;
+    s->ids_blob = cur->base + ids_start;
+    s->ids_blob_len = off - ids_start;
+    s->ids = NULL;
+  }
+
+  {
+    const unsigned char *p = map_take(cur, (size_t)s->nseq*sizeof(int));
+    if (!p) goto fail;
+    s->seqTermOrder = (int *)malloc((size_t)s->nseq*sizeof(int));
+    if (!s->seqTermOrder && s->nseq > 0) goto fail;
+    memcpy(s->seqTermOrder, p, (size_t)s->nseq*sizeof(int));
+  }
+  {
+    const unsigned char *p = map_take(cur, (size_t)s->nseq*sizeof(IndexType));
+    if (!p) goto fail;
+    s->seqlengths = (IndexType *)malloc((size_t)s->nseq*sizeof(IndexType));
+    if (!s->seqlengths && s->nseq > 0) goto fail;
+    memcpy(s->seqlengths, p, (size_t)s->nseq*sizeof(IndexType));
+  }
+
+  /* SA checkpoint blob: used in-place in the mapping */
+  s->sa = (uchar *)map_take(cur, (size_t)s->ncheck*(size_t)s->nbytes);
+  if (!s->sa) goto fail;
+
+  s->maxlength = 0;
+  s->hash = NULL;
+  s->hash_step = 0;
+
+  return s;
+
+fail:
+  free_suffixArray(s);
+  return NULL;
 }
 
 
@@ -316,8 +440,12 @@ suffixArray *read_suffixArray_header(FILE *fp) {
 
 /* Read SA  */
 void read_suffixArray_body(suffixArray *s, FILE *fp) {
-  s->sa = (uchar *)malloc(s->ncheck*s->nbytes*sizeof(uchar));
-  fread(s->sa,sizeof(uchar),s->ncheck*s->nbytes,fp);
+  s->sa = (uchar *)malloc((size_t)s->ncheck*(size_t)s->nbytes);
+  if (!s->sa) { fprintf(stderr,"Error: out of memory reading suffix array\n"); exit(EXIT_FAILURE); }
+  if (fread(s->sa,sizeof(uchar),(size_t)s->ncheck*(size_t)s->nbytes,fp) != (size_t)s->ncheck*(size_t)s->nbytes) {
+    fprintf(stderr,"Error: suffix array file is truncated or corrupt\n");
+    exit(EXIT_FAILURE);
+  }
 }
 
 

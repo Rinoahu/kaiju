@@ -34,7 +34,7 @@ class ConsumerThreadx: public ConsumerThread  {
 	void classify_greedyblosum();
 	void ids_from_SI(SI *);
 	void ids_from_SI_recursive(SI *);
-	std::set<char *> match_ids;
+	std::set<std::string> match_ids;
 
 	public:
 	ConsumerThreadx(ProducerConsumerQueue<ReadItem*>* workQueue, Config * config) : ConsumerThread(workQueue, config) { };

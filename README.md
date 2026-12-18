@@ -175,6 +175,14 @@ Kaiju can use multiple parallel threads, which can be specified with the `-z` op
 kaiju -z 25 -t nodes.dmp -f kaiju_db.fmi -i inputfile.fastq -o kaiju.out
 ```
 
+### Sharing the database between multiple processes
+By default, Kaiju reads the entire index into each process's private memory, so running several Kaiju instances on the same machine multiplies the memory usage. With the `--mmap` flag, Kaiju maps the `.fmi` index file into memory instead of loading it into private memory. The mapped pages are read-only and shared between all processes on the same machine that use `--mmap`, so the index is effectively loaded only once, no matter how many Kaiju instances are running. This is especially useful when running many Kaiju jobs in parallel on a shared machine:
+```
+kaiju --mmap -t nodes.dmp -f kaiju_db.fmi -i inputfile.fastq -o kaiju.out
+```
+The index is populated eagerly at startup (via `MAP_POPULATE`, falling back to lazy loading only if that is unavailable), so `--mmap` starts roughly as fast as the default loader while still sharing the physical pages between processes. If the whole index cannot fit in RAM, neither mode will work well regardless; use a smaller database in that case.
+The output is identical to running without `--mmap`. Note that the `nodes.dmp` taxonomy file is still loaded into private memory as before, and that `kaiju-multi` (see below) already processes multiple input files within a single process, in which case the index is loaded only once regardless of this option.
+
 ### kaiju-multi
 While `kaiju` can only process one input, `kaiju-multi` can take a comma-separated list of input files (and optionally output files) for processing multiple samples at once:
 ```

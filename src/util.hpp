@@ -43,6 +43,6 @@ bool is_ancestor(const std::unordered_map<uint64_t,uint64_t> &, uint64_t, uint64
 
 uint64_t lca_from_ids(Config *, std::unordered_map<uint64_t,unsigned int> &, const std::set<uint64_t> &);
 
-void readFMI(std::string fmi_filename, Config * config);
+void readFMI(std::string fmi_filename, Config * config, bool use_mmap = false);
 
 #endif

@@ -5,17 +5,22 @@
 
 #include "common.h"
 
-/* Simple FM index with a checkpoint for every 256 letters */
+/* Simple FM index with a checkpoint for every 256 letters.
+   index1/index2 are flat, row-major arrays (row = checkpoint, col = letter)
+   holding raw bytes; access them through the fmi_get/set accessors in
+   fmicommon.h, which are safe for unaligned data in mmap'd files. */
 typedef struct {
   int alen;           // Length of alphabet
   IndexType bwtlen;   // Total length of BWT
-  uchar *bwt;         // BWT string
+  uchar *bwt;         // BWT string (packed bytes)
   int N1;             // Total number of entries in index 1 (bwtlen>>ex1 +1);
   int N2;             // Total number of entries in index 2 (bwtlen>>ex2 +1);
-  IndexType **index1; // FM index1 (one array per letter)
-  ushort **index2;    // Counts relative to index1 checkpoints (assuming 16 bit int)
+  unsigned char *index1; // flat N1*alen IndexType values, row-major
+  unsigned char *index2; // flat N2*alen ushort values, row-major
   int *startLcode;    // start numbers for byte encoding of letter and number
 } FMI;
+
+#include "fmi_access.h"
 
 
 
@@ -23,6 +28,7 @@ typedef struct {
 /* FUNCTION PROTOTYPES BEGIN  ( by funcprototypes.pl ) */
 FMI *alloc_FMI(uchar *bwt, IndexType bwtlen, int alen);
 FMI *read_fmi(FILE *fp);
+FMI *read_fmi_mmap(MapCursor *cur);
 void write_fmi(const FMI *f, FILE *fp);
 IndexType FMindex(FMI *f, uchar ct, IndexType k);
 IndexType FMindexCurrent(FMI *f, uchar *c, IndexType k);

@@ -5,6 +5,12 @@
 #include <string.h>
 #include <ctype.h>
 #include <pthread.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <stdint.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <errno.h>
 
 #include "common.h"
 #include "bwt.h"
@@ -48,16 +54,30 @@ void write_BWT_header(BWT *b, FILE *bwtfile) {
 /*
 	 Read BWT from file (made by mkbwt) and resturn in BWT struct
 	 */
-static BWT *read_BWT_header(FILE *bwtfile) {
-	BWT *b=(BWT *)malloc(sizeof(BWT));
+static int alphabet_ok(const char *a, int alen) {
+	int i;
+	for (i=0; i<alen; ++i) {
+		if ((unsigned char)a[i] < 32 || (unsigned char)a[i] > 126) return 0;
+	}
+	return 1;
+}
 
-	fread(&(b->len),sizeof(IndexType),1,bwtfile);
-	fread(&(b->nseq),sizeof(int),1,bwtfile);
-	fread(&(b->alen),sizeof(int),1,bwtfile);
+static BWT *read_BWT_header(FILE *bwtfile) {
+	BWT *b=(BWT *)calloc(1,sizeof(BWT));
+
+	if (fread(&(b->len),sizeof(IndexType),1,bwtfile)!=1) goto fail;
+	if (fread(&(b->nseq),sizeof(int),1,bwtfile)!=1) goto fail;
+	if (fread(&(b->alen),sizeof(int),1,bwtfile)!=1) goto fail;
+	if (b->len < 0 || b->nseq < 0 || b->alen < 1 || b->alen > 4096) goto fail;
 	b->alphabet=(char *)calloc(sizeof(char),b->alen+1);
-	fread(b->alphabet,sizeof(char),b->alen,bwtfile);
+	if (fread(b->alphabet,sizeof(char),b->alen,bwtfile)!=(size_t)b->alen) goto fail;
+	if (!alphabet_ok(b->alphabet,b->alen)) goto fail;
 
 	return b;
+
+fail:
+	fprintf(stderr,"Error: BWT header is truncated or corrupt\n");
+	exit(EXIT_FAILURE);
 }
 
 
@@ -66,8 +86,12 @@ static BWT *read_BWT_header(FILE *bwtfile) {
 	 */
 BWT *read_BWT(FILE *bwtfile) {
 	BWT *b=read_BWT_header(bwtfile);
-	b->bwt = (uchar *)malloc(b->len*sizeof(uchar));
-	fread(b->bwt,sizeof(uchar),b->len,bwtfile);
+	b->bwt = (uchar *)malloc((size_t)b->len*sizeof(uchar));
+	if (!b->bwt) { fprintf(stderr,"Error: out of memory reading BWT\n"); exit(EXIT_FAILURE); }
+	if (fread(b->bwt,sizeof(uchar),b->len,bwtfile)!=(size_t)b->len) {
+		fprintf(stderr,"Error: BWT is truncated or corrupt\n");
+		exit(EXIT_FAILURE);
+	}
 	return b;
 }
 
@@ -80,11 +104,114 @@ BWT *readIndexes(FILE *fp) {
 
 	b->bwt=NULL;
 
-	b->s = read_suffixArray_header(fp);
-	read_suffixArray_body(b->s, fp);
+	b->s = read_suffixArray_header(fp);   /* exits on error */
+	read_suffixArray_body(b->s, fp);      /* exits on error */
 	b->f = read_fmi(fp);
+	if (!b->f) { free_suffixArray(b->s); free(b->alphabet); free(b); return NULL; }
+
+	/* The BWT length is stored in all three sections; they must agree */
+	if (b->s->len != b->len || b->f->bwtlen != b->len) {
+		fprintf(stderr, "Error: inconsistent BWT length between the BWT, suffix array and FM-index sections\n");
+		free_suffixArray(b->s); free(b->alphabet); free(b->f->bwt); free(b->f->index1); free(b->f->index2); free(b->f->startLcode); free(b->f); free(b);
+		return NULL;
+	}
+
+	/* The file must be consumed exactly: no missing or trailing bytes */
+	{
+		struct stat st;
+		off_t pos = ftello(fp);
+		if (fstat(fileno(fp), &st) != 0 || pos < 0 || (uintmax_t)st.st_size != (uintmax_t)pos) {
+			fprintf(stderr, "Error: file size does not match the index contents\n");
+			free_suffixArray(b->s); free(b->alphabet); free(b->f->bwt); free(b->f->index1); free(b->f->index2); free(b->f->startLcode); free(b->f); free(b);
+			return NULL;
+		}
+	}
 
 	return b;
+}
+
+/*
+ 	 Read indexes from a memory-mapped file and return in a BWT struct.
+ 	 The bulk of the data (BWT string, FM-index checkpoints, suffix array
+ 	 checkpoints) is used in-place in the mapping, so multiple processes
+ 	 sharing the file share these physical pages. The per-sequence id strings
+ 	 are referenced through offsets into the mapping as well.
+ 	 Exits the program on any error (like the other loader paths).
+ */
+BWT *readIndexes_mmap(const char *path) {
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) { fprintf(stderr, "Error: cannot open file %s: %s\n", path, strerror(errno)); exit(EXIT_FAILURE); }
+	struct stat st;
+	if (fstat(fd, &st) != 0) { fprintf(stderr, "Error: cannot stat file %s: %s\n", path, strerror(errno)); close(fd); exit(EXIT_FAILURE); }
+	size_t map_size = (size_t)st.st_size;
+	if (map_size == 0) { fprintf(stderr, "Error: file %s is empty\n", path); close(fd); exit(EXIT_FAILURE); }
+
+	/* Read-only shared mapping: all processes mapping this file share the same physical pages.
+	 * Populate the mapping up-front (like the fread path bulk-loads the index): it reads the
+	 * file with the kernel's sequential reader instead of faulting every page in at random
+	 * access time during classification, which would be much slower on huge indexes.
+	 * The pages are still shared, not copied — only the population strategy changes. */
+	void *base = NULL;
+#ifdef MAP_POPULATE
+	base = mmap(NULL, map_size, PROT_READ, MAP_SHARED | MAP_POPULATE, fd, 0);
+	if (base == MAP_FAILED) {
+		int e = errno;
+		fprintf(stderr, "Warning: MAP_POPULATE failed (%s); falling back to lazy loading\n", strerror(e));
+		base = NULL;
+		errno = 0;
+	}
+#endif
+	if (base == NULL) {
+		base = mmap(NULL, map_size, PROT_READ, MAP_SHARED, fd, 0);
+		int saved_errno = errno;
+		if (base == MAP_FAILED) { fprintf(stderr, "Error: cannot mmap file %s: %s\n", path, strerror(saved_errno)); exit(EXIT_FAILURE); }
+		/* lazy path: tell the kernel to not bother with readahead for a random-access workload */
+#ifdef MADV_RANDOM
+		madvise(base, map_size, MADV_RANDOM); /* best effort, ignore errors */
+#endif
+	}
+	/* Ask for huge pages if the kernel/THP setup allows (ignored otherwise).
+	   The index is accessed randomly, so 2 MiB pages cut TLB misses. */
+#ifdef MADV_HUGEPAGE
+	madvise(base, map_size, MADV_HUGEPAGE); /* best effort, ignore errors */
+#endif
+	close(fd);
+
+	MapCursor cur;
+	cur.base = (const unsigned char *)base;
+	cur.off = 0;
+	cur.size = map_size;
+
+	BWT *b = (BWT *)calloc(1,sizeof(BWT));
+
+	/* Part 1: BWT header */
+	if (map_read(&b->len, &cur, sizeof(IndexType))) goto corrupt;
+	if (map_read(&b->nseq, &cur, sizeof(int))) goto corrupt;
+	if (map_read(&b->alen, &cur, sizeof(int))) goto corrupt;
+	if (b->len < 0 || b->nseq < 0 || b->alen < 1 || b->alen > 4096) goto corrupt;
+	b->alphabet = (char *)calloc((size_t)b->alen+1, 1);
+	if (!b->alphabet) goto corrupt;
+	if (map_read(b->alphabet, &cur, b->alen)) goto corrupt;
+	if (!alphabet_ok(b->alphabet, b->alen)) goto corrupt;
+	b->bwt = NULL; /* the actual BWT lives in b->f->bwt */
+
+	/* Part 2: suffix array (header, ids, checkpoints) */
+	b->s = read_suffixArray_mmap(&cur);
+	if (!b->s) goto corrupt;
+
+	/* Part 3: FM index */
+	b->f = read_fmi_mmap(&cur);
+	if (!b->f) goto corrupt;
+
+	/* The BWT length is stored in all three sections; they must agree */
+	if (b->s->len != b->len || b->f->bwtlen != b->len) goto corrupt;
+
+	if (cur.off != map_size) goto corrupt;   /* trailing bytes: not a valid kaiju index */
+	return b;
+
+corrupt:
+	fprintf(stderr, "Error: file %s is truncated or corrupt\n", path);
+	exit(EXIT_FAILURE);
 }
 
 
@@ -105,6 +232,12 @@ BWT *readIndexes(FILE *fp) {
 void get_suffix(FMI *fmi, suffixArray *s, IndexType i, int *iseq, IndexType *pos) {
 	IndexType k=0;
 	uchar c=1;
+	IndexType idx;
+
+	if (i < 0 || i > fmi->bwtlen) {
+		fprintf(stderr, "Error: suffix-array index out of range (the .fmi file is corrupt?)\n");
+		exit(EXIT_FAILURE);
+	}
 
 	while ( c && (i & s->check) ) {
 		i = FMindexCurrent(fmi,&c,i);
@@ -112,11 +245,19 @@ void get_suffix(FMI *fmi, suffixArray *s, IndexType i, int *iseq, IndexType *pos
 	}
 
 	if (c) {
-		suffixArray_decode_number(iseq, pos,
-				(i>>s->chpt_exp)-((s->nseq-1)>>s->chpt_exp)-1, s);
+		idx = (i>>s->chpt_exp)-((s->nseq-1)>>s->chpt_exp)-1;
+		if (idx < 0 || idx >= s->ncheck) {
+			fprintf(stderr, "Error: suffix-array checkpoint index out of range (the .fmi file is corrupt?)\n");
+			exit(EXIT_FAILURE);
+		}
+		suffixArray_decode_number(iseq, pos, idx, s);
+		if (*iseq < 0 || *iseq >= s->nseq) {
+			fprintf(stderr, "Error: sequence index out of range (the .fmi file is corrupt?)\n");
+			exit(EXIT_FAILURE);
+		}
 		*pos += k;
 	}
-	else { *iseq = i; *pos=k-1; }
+	else { *iseq = (int)i; *pos=k-1; }
 
 }
 
@@ -127,6 +268,11 @@ void get_suffix(FMI *fmi, suffixArray *s, IndexType i, int *iseq, IndexType *pos
 uchar *retrieve_seq(int snum, BWT *b) {
 	IndexType l, k;
 	uchar *seq, *cur;
+
+	if (snum < 0 || snum >= b->s->nseq) {
+		fprintf(stderr, "Error: sequence number out of range (the .fmi file is corrupt?)\n");
+		exit(EXIT_FAILURE);
+	}
 
 	l = b->s->seqlengths[snum];
 	k = (IndexType)(b->s->seqTermOrder[snum]);
@@ -145,8 +291,8 @@ uchar *retrieve_seq(int snum, BWT *b) {
 /* Find whole (initial) suffix interval for letter ct */
 IndexType InitialSI(FMI *f, uchar ct, IndexType *si) {
 	IndexType r = f->N1-1;
-	si[0]=f->index1[r][ct];
-	if (ct<f->alen-1) si[1]=f->index1[r][ct+1];
+	si[0]=fmi_index1(f,r,ct);
+	if (ct<f->alen-1) si[1]=fmi_index1(f,r,ct+1);
 	else si[1]=f->bwtlen;
 	return si[1]-si[0]+1;
 }

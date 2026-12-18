@@ -266,7 +266,8 @@ void ConsumerThreadx::ids_from_SI(SI *si) {
 			break;
 		}
 		get_suffix(config->fmi, config->bwt->s, k, &iseq, &pos);
-		match_ids.insert(config->bwt->s->ids[iseq]);
+		char id_buf[256];
+		match_ids.insert(get_suffix_id(config->bwt->s, iseq, id_buf));
 	}
 }
 
@@ -280,7 +281,8 @@ void ConsumerThreadx::ids_from_SI_recursive(SI *si) {
 				break;
 			}
 			get_suffix(config->fmi, config->bwt->s, k, &iseq, &pos);
-			match_ids.insert(config->bwt->s->ids[iseq]);
+			char id_buf[256];
+			match_ids.insert(get_suffix_id(config->bwt->s, iseq, id_buf));
 		} // end for
 		si_it = si_it->samelen;
 	} // end while all SI with same length

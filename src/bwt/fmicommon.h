@@ -10,6 +10,17 @@
 #ifndef COMMONFMI_h
 #define COMMONFMI_h
 
+/* Abort on an FM-index position outside [0, f->bwtlen]. With a corrupted
+   index file the values read from it can be arbitrary; without this check
+   the checkpoint logic would read (and the matcher would wander) far out of
+   bounds. */
+static inline void fmi_check_k(const FMI *f, IndexType k) {
+  if (k < 0 || k > f->bwtlen) {
+    fprintf(stderr, "Error: FM-index position out of range (the .fmi file is corrupt?)\n");
+    exit(EXIT_FAILURE);
+  }
+}
+
 // const char ex1=16;   // Exponent for checkpoint index 1 (dist 2^e1 between them)
 #define ex1 16   // Exponent for checkpoint index 1 (dist 2^e1 between them)
 
@@ -60,6 +71,7 @@ static inline int fmi_direction(IndexType k) {
 static inline IndexType fmi_chpt_value_with_dir(const FMI *f, const IndexType k, const uchar c, const int direction) {
   IndexType chpt1, chpt2;
 
+  fmi_check_k(f, k);
   chpt2 = k>>ex2;
   if (direction>0) chpt2 += 1;
 
@@ -69,7 +81,14 @@ static inline IndexType fmi_chpt_value_with_dir(const FMI *f, const IndexType k,
   */
   chpt1 = chpt2>>(ex1-ex2);
 
-  return f->index1[chpt1][c] + f->index2[chpt2][c];
+  /* The row indices must be in range; a file whose N1/N2 don't match its
+     bwtlen would otherwise read past the checkpoint arrays. */
+  if (chpt1 < 0 || chpt1 >= f->N1 || chpt2 < 0 || chpt2 >= f->N2) {
+    fprintf(stderr, "Error: FM-index checkpoint out of range (the .fmi file is corrupt?)\n");
+    exit(EXIT_FAILURE);
+  }
+
+  return fmi_index1(f,chpt1,c) + (IndexType)fmi_index2(f,chpt2,c);
 }
 
 
@@ -80,8 +99,7 @@ static inline IndexType fmi_chpt_value_with_dir(const FMI *f, const IndexType k,
    + some additionals
 */
 static FMI *alloc_FMI_common(uchar *bwt, IndexType bwtlen, int alen, size_t index2_size) {
-  int i;
-  FMI *f = (FMI*)malloc(sizeof(FMI));
+  FMI *f = (FMI*)calloc(1,sizeof(FMI));
   f->alen = alen;
   f->bwt = bwt;
   f->bwtlen = bwtlen;
@@ -89,13 +107,10 @@ static FMI *alloc_FMI_common(uchar *bwt, IndexType bwtlen, int alen, size_t inde
   if (f->N1<<ex1 == bwtlen) f->N1 -= 1;
   f->N2 = ((bwtlen-1)>>ex2)+2;
   if (f->N1<<ex2 == bwtlen) f->N2 -= 1;
-  f->index1 = (IndexType **)malloc(f->N1*sizeof(IndexType *));
-  for (i=0;i<f->N1;++i) f->index1[i]=(IndexType *)malloc(alen*sizeof(IndexType));
-  f->index2 = (ushort**)malloc(f->N2*sizeof(ushort*));
-  for (i=0;i<f->N2;++i) f->index2[i]=(ushort *)malloc(index2_size*alen);
+  f->index1 = (unsigned char *)calloc((size_t)f->N1*(size_t)alen, sizeof(IndexType));
+  f->index2 = (unsigned char *)calloc((size_t)f->N2*(size_t)alen, index2_size);
   return f;
 }
-
 
 
 /* This function sets the values at index1 and index2.
@@ -109,7 +124,7 @@ static FMI *makeIndex_common(uchar *bwt, long bwtlen, int alen) {
 
   current = (int *)calloc(alen,sizeof(int));
   total = (IndexType *)calloc(alen,sizeof(IndexType));
-  for (a=0;a<alen;++a) fmi->index2[0][a]=0;
+  for (a=0;a<alen;++a) fmi_set_index2(fmi,0,a,0);
 
   /*
   for (a=0;a<alen;++a) fmi->index1[0][a]=0;
@@ -126,13 +141,13 @@ static FMI *makeIndex_common(uchar *bwt, long bwtlen, int alen) {
     /* Check if we are at a checkpoint 1 */
     if ( !(ii&check1) ) {
       R1 = ii>>ex1;
-      for (a=0;a<alen;++a) fmi->index1[R1][a]=total[a];
+      for (a=0;a<alen;++a) fmi_set_index1(fmi,R1,a,total[a]);
     }
     /* Check if we are at a checkpoint 2 */
     if ( ii>0 && !(ii&check2) ) {
       R2 = ii>>ex2;
       /* Checkpoint values */
-      for (a=0; a<alen; ++a) fmi->index2[R2][a]=(ushort)(total[a]-fmi->index1[R1][a]);
+      for (a=0; a<alen; ++a) fmi_set_index2(fmi,R2,a,(ushort)(total[a]-fmi_index1(fmi,R1,a)));
       /* Reset counter */
       for (a=0;a<alen;++a) current[a]=0;
       i=0;
@@ -154,15 +169,15 @@ static FMI *makeIndex_common(uchar *bwt, long bwtlen, int alen) {
   // R2 = 1+(ii>>ex2);
   R2 = fmi->N2-1;
   /* Insert values in checkpoint 2 */
-  for (a=0;a<alen;++a) fmi->index2[R2][a]=(ushort)(total[a]-fmi->index1[R1][a]);
+  for (a=0;a<alen;++a) fmi_set_index2(fmi,R2,a,(ushort)(total[a]-fmi_index1(fmi,R1,a)));
 
   fprintf(stderr,"index2 done ... ");
 
   // Save the letter starts in the last index1
   // Add to all of index1
-  fmi->index1[fmi->N1-1][0]=0;
-  for (a=1;a<alen;++a) fmi->index1[fmi->N1-1][a]=fmi->index1[fmi->N1-1][a-1]+total[a-1];
-  for (R1=0; R1 < fmi->N1-1; ++R1) for (a=1;a<alen;++a) fmi->index1[R1][a] += fmi->index1[fmi->N1-1][a];
+  fmi_set_index1(fmi,fmi->N1-1,0,0);
+  for (a=1;a<alen;++a) fmi_set_index1(fmi,fmi->N1-1,a,fmi_index1(fmi,fmi->N1-1,a-1)+total[a-1]);
+  for (R1=0; R1 < fmi->N1-1; ++R1) for (a=1;a<alen;++a) fmi_set_index1(fmi,R1,a,fmi_index1(fmi,R1,a)+fmi_index1(fmi,fmi->N1-1,a));
 
   free(current);
   free(total);
@@ -173,47 +188,80 @@ static FMI *makeIndex_common(uchar *bwt, long bwtlen, int alen) {
 
 /* Write the FMI in file (binary) */
 static void write_fmi_common(const FMI *f, int index2_size, FILE *fp) {
-  int i;
   fwrite(&(f->alen),sizeof(int),1,fp);
   fwrite(&(f->bwtlen),sizeof(IndexType),1,fp);
   fwrite(&(f->N1),sizeof(int),1,fp);
   fwrite(&(f->N2),sizeof(int),1,fp);
   fwrite(f->bwt,sizeof(uchar),f->bwtlen,fp);
-  for (i=0; i<f->N1; ++i) fwrite(f->index1[i],sizeof(IndexType),f->alen,fp);
-  for (i=0; i<f->N2; ++i) fwrite(f->index2[i],1,f->alen*index2_size,fp);
+  fwrite(f->index1,sizeof(IndexType),(size_t)f->N1*(size_t)f->alen,fp);
+  fwrite(f->index2,1,(size_t)f->N2*(size_t)f->alen*(size_t)index2_size,fp);
 }
 
 
 
 /* Read the FMI in file (binary)
 */
+/* Sanity limits for the numbers in the file, so a corrupt file cannot
+   trigger an absurd allocation. The alphabet has at most a few hundred
+   symbols in practice (proteins: 21). */
+#define FMI_MAX_ALEN 4096
+
 static FMI *read_fmi_common(int index2_size, FILE *fp) {
-  int i;
-  FMI *f = (FMI *)malloc(sizeof(FMI));
+  FMI *f = (FMI *)calloc(1,sizeof(FMI));
 
-  f->bwt=NULL;
+  if (fread(&(f->alen),sizeof(int),1,fp)!=1) goto fail;
+  if (fread(&(f->bwtlen),sizeof(IndexType),1,fp)!=1) goto fail;
+  if (fread(&(f->N1),sizeof(int),1,fp)!=1) goto fail;
+  if (fread(&(f->N2),sizeof(int),1,fp)!=1) goto fail;
+  if (f->alen < 1 || f->alen > FMI_MAX_ALEN) goto fail;
+  if (f->bwtlen < 0 || f->N1 < 0 || f->N2 < 0) goto fail;
 
-  fread(&(f->alen),sizeof(int),1,fp);
-  fread(&(f->bwtlen),sizeof(IndexType),1,fp);
-  fread(&(f->N1),sizeof(int),1,fp);
-  fread(&(f->N2),sizeof(int),1,fp);
+  f->bwt=(uchar *)malloc((size_t)f->bwtlen*sizeof(uchar));
+  if (!f->bwt) goto fail;
+  if (fread(f->bwt,sizeof(uchar),f->bwtlen,fp)!=(size_t)f->bwtlen) goto fail;
 
-  f->bwt=(uchar *)malloc(f->bwtlen*sizeof(uchar));
-  fread(f->bwt,sizeof(uchar),f->bwtlen,fp);
+  f->index1 = (unsigned char *)malloc((size_t)f->N1*(size_t)f->alen*sizeof(IndexType));
+  if (!f->index1) goto fail;
+  if (fread(f->index1,sizeof(IndexType),(size_t)f->N1*(size_t)f->alen,fp)!=(size_t)f->N1*(size_t)f->alen) goto fail;
 
-  f->index1 = (IndexType **)malloc(f->N1*sizeof(IndexType *));
-  for (i=0;i<f->N1;++i) {
-    f->index1[i]=(IndexType *)malloc(f->alen*sizeof(IndexType));
-    fread(f->index1[i],sizeof(IndexType),f->alen,fp);
-  }
-
-  f->index2 = (ushort**)malloc(f->N2*sizeof(uchar*));
-  for (i=0;i<f->N2;++i) {
-    f->index2[i]=(ushort *)malloc(f->alen*index2_size);
-    fread(f->index2[i],1,f->alen*index2_size,fp);
-  }
+  f->index2 = (unsigned char *)malloc((size_t)f->N2*(size_t)f->alen*(size_t)index2_size);
+  if (!f->index2) goto fail;
+  if (fread(f->index2,1,(size_t)f->N2*(size_t)f->alen*(size_t)index2_size,fp)!=(size_t)f->N2*(size_t)f->alen*(size_t)index2_size) goto fail;
 
   return f;
+
+fail:
+  free(f->bwt); free(f->index1); free(f->index2); free(f);
+  return NULL;
+}
+
+/* Read the FMI section out of a memory-mapped file.
+   Advances *cur past the FMI section. The index arrays are NOT copied;
+   they are used in-place in the mapping (hence no ownership of them).
+   The bwt string and the index arrays point directly into the mapping.
+   startLcode (alen+1 ints) is read via *cur by the caller. */
+static FMI *read_fmi_mmap_common(MapCursor *cur, int index2_size) {
+  FMI *f = (FMI *)calloc(1,sizeof(FMI));
+
+  if (map_read(&f->alen,cur,sizeof(int))) goto fail;
+  if (map_read(&f->bwtlen,cur,sizeof(IndexType))) goto fail;
+  if (map_read(&f->N1,cur,sizeof(int))) goto fail;
+  if (map_read(&f->N2,cur,sizeof(int))) goto fail;
+  if (f->alen < 1 || f->alen > FMI_MAX_ALEN) goto fail;
+  if (f->bwtlen < 0 || f->N1 < 0 || f->N2 < 0) goto fail;
+
+  f->bwt = (uchar *)map_take(cur,(size_t)f->bwtlen*sizeof(uchar));
+  if (!f->bwt) goto fail;
+  f->index1 = (unsigned char *)map_take(cur,(size_t)f->N1*(size_t)f->alen*sizeof(IndexType));
+  if (!f->index1) goto fail;
+  f->index2 = (unsigned char *)map_take(cur,(size_t)f->N2*(size_t)f->alen*(size_t)index2_size);
+  if (!f->index2) goto fail;
+
+  return f;
+
+fail:
+  free(f);
+  return NULL;
 }
 
 

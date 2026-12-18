@@ -83,12 +83,18 @@ static char *translation_table(char *alphabet, char *translation, char dummy, in
 
   if (!casesens) {
     for (i=0; i<l; ++i) {
-      table[toupper(alphabet[i])]=translation[i];
-      table[tolower(alphabet[i])]=translation[i];
+      unsigned char ch = (unsigned char)alphabet[i];
+      if (ch > 127) continue;   /* never index the 128-byte table with >=128 */
+      table[toupper(ch)]=translation[i];
+      table[tolower(ch)]=translation[i];
     }
   }
   else {
-    for (i=0; i<l; ++i) table[alphabet[i]] = translation[i];
+    for (i=0; i<l; ++i) {
+      unsigned char ch = (unsigned char)alphabet[i];
+      if (ch > 127) continue;
+      table[ch] = translation[i];
+    }
   }
 
   if (freetrans) free(translation);

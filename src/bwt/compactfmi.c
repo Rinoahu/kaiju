@@ -72,10 +72,17 @@ static inline uchar fmi_decode_letter(uchar code) { return lcode[code]; }
 static inline uchar fmi_decode_number(uchar code) { return ncode[code]; }
 
 
-static void fmi_fill_codes(int alen, int *startLcode) {
+static int fmi_fill_codes(int alen, int *startLcode) {
   int a, n, k;
 
-  // for (a=0;a<alen+1;++a) fprintf(stderr,"fmi_fill_codes %d %d\n",a,startLcode[a]);
+  /* Validate the letter->code table read from the file before using it to
+     index the 256-byte lcode/ncode tables: it must start at 0, end at 256,
+     be non-decreasing and stay within [0,256]. */
+  if (startLcode[0] != 0 || startLcode[alen] != 256) return 0;
+  for (a=1; a<=alen; ++a) {
+    if (startLcode[a] < 0 || startLcode[a] > 256) return 0;
+    if (startLcode[a] < startLcode[a-1]) return 0;
+  }
 
   for (a=0;a<alen;++a) {
     n=0;
@@ -86,6 +93,7 @@ static void fmi_fill_codes(int alen, int *startLcode) {
     lcode[k]=a;
     ncode[k]=255;
   }
+  return 1;
 }
 
 
@@ -164,9 +172,36 @@ FMI *alloc_FMI(uchar *bwt, IndexType bwtlen, int alen) {
 
 FMI *read_fmi(FILE *fp) {
   FMI *f = read_fmi_common(sizeof(ushort),fp);
-  f->startLcode = (int *)malloc((f->alen+1)*sizeof(int));
-  fread(f->startLcode,sizeof(int),f->alen+1,fp);
-  fmi_fill_codes(f->alen,f->startLcode);
+  if (!f) return NULL;
+  f->startLcode = (int *)malloc((size_t)(f->alen+1)*sizeof(int));
+  if (!f->startLcode) { free(f->bwt); free(f->index1); free(f->index2); free(f); return NULL; }
+  if (fread(f->startLcode,sizeof(int),f->alen+1,fp)!=(size_t)(f->alen+1)) {
+    free(f->startLcode); free(f->bwt); free(f->index1); free(f->index2); free(f);
+    return NULL;
+  }
+  if (!fmi_fill_codes(f->alen,f->startLcode)) {
+    free(f->startLcode); free(f->bwt); free(f->index1); free(f->index2); free(f);
+    return NULL;
+  }
+  return f;
+}
+
+/* Read the FMI section out of a memory-mapped file.
+   Advances *cur past the end of the FMI section. The BWT string and the
+   index arrays are accessed in-place in the mapping (shared, read-only). */
+FMI *read_fmi_mmap(MapCursor *cur) {
+  FMI *f = read_fmi_mmap_common(cur, sizeof(ushort));
+  if (!f) return NULL;
+  f->startLcode = (int *)malloc((size_t)(f->alen+1)*sizeof(int));
+  if (!f->startLcode) { free(f); return NULL; }   /* bwt/index arrays belong to the mapping */
+  if (map_read(f->startLcode, cur, (size_t)(f->alen+1)*sizeof(int))) {
+    free(f->startLcode); free(f);   /* bwt/index arrays belong to the mapping */
+    return NULL;
+  }
+  if (!fmi_fill_codes(f->alen,f->startLcode)) {
+    free(f->startLcode); free(f);   /* bwt/index arrays belong to the mapping */
+    return NULL;
+  }
   return f;
 }
 
@@ -198,16 +233,34 @@ void write_fmi(const FMI *f, FILE *fp) {
    will count in order to return the correct FMI value
    Note that it return the number*direction (negative for forward search)
 */
-static inline int fmi_bwt2number(const uchar c, uchar *bwt, const int direction) {
+static inline int fmi_bwt2number(const FMI *f, const uchar c, uchar *bwt, const int direction) {
   int n, k=0;
+  const unsigned char *bwt_start = f->bwt;
+  const unsigned char *bwt_end = f->bwt + f->bwtlen;   /* one past the end */
+
+#define FMI_CHECK_BWT()                                                        \
+  do {                                                                         \
+    if (bwt < bwt_start || bwt >= bwt_end) {                                   \
+      fprintf(stderr, "Error: FM-index scan went past the BWT (the .fmi file is corrupt?)\n"); \
+      exit(EXIT_FAILURE);                                                      \
+    }                                                                          \
+  } while (0)
 
   /* Search if n==255  */
-  while ( ( n = fmi_decode_number(*bwt) ) ==255 ) {
+  for (;;) {
+    FMI_CHECK_BWT();
+    n = fmi_decode_number(*bwt);
+    if (n != 255) break;
     k += 1;
     /* Find next letter equal to c */
-    bwt+=direction;
-    while ( fmi_decode_letter(*bwt) != c) bwt+=direction;
+    bwt += direction;
+    for (;;) {
+      FMI_CHECK_BWT();
+      if (fmi_decode_letter(*bwt) == c) break;
+      bwt += direction;
+    }
   }
+#undef FMI_CHECK_BWT
 
   if (direction <0) return n+k;
   else return -n-k-1;
@@ -224,14 +277,25 @@ static inline int fmi_chpt_difference(FMI *f, IndexType k, uchar c, int directio
   IndexType chpt1, chpt1up, chpt2;
   int diff;
 
+  fmi_check_k(f, k);
   chpt2 = k>>ex2;
-  diff = (int)(f->index2[chpt2+1][c] - f->index2[chpt2][c]);
+  if (chpt2+1 >= (IndexType)f->N2) {
+    fprintf(stderr, "Error: FM-index checkpoint out of range (the .fmi file is corrupt?)\n");
+    exit(EXIT_FAILURE);
+  }
+  diff = (int)(fmi_index2(f,chpt2+1,c)) - (int)(fmi_index2(f,chpt2,c));
 
   /* Special case: k is just below chpt1 */
   if ( direction > 0 ) {
     chpt1 = k>>ex1;
     chpt1up = (chpt2+1)>>(ex1-ex2);
-    if (chpt1 != chpt1up) diff += (int)(f->index1[c][chpt1up] - f->index1[c][chpt1]);
+    if (chpt1 != chpt1up) {
+      if (chpt1up >= (IndexType)f->N1 || chpt1 >= (IndexType)f->N1) {
+        fprintf(stderr, "Error: FM-index checkpoint out of range (the .fmi file is corrupt?)\n");
+        exit(EXIT_FAILURE);
+      }
+      diff += (int)(fmi_index1(f,chpt1up,c) - fmi_index1(f,chpt1,c));
+    }
   }
 
   return diff;
@@ -246,13 +310,15 @@ static inline int fmi_chpt_difference(FMI *f, IndexType k, uchar c, int directio
   Stop if bound is reached
   Returns NULL if letter is NOT found
 */
-static inline uchar *find_closest_letter_with_bound(const uchar ct, uchar *bwt,
+static inline uchar *find_closest_letter_with_bound(const FMI *f, const uchar ct, uchar *bwt,
 				       const int dir, const uchar *bound) {
-  while ( ct != fmi_decode_letter(*bwt) ) {
-    if (bwt == bound) { return NULL; }
+  const unsigned char *lo = f->bwt, *hi = f->bwt + f->bwtlen;   /* one past the end */
+  for (;;) {
+    if (bwt < lo || bwt >= hi) return NULL;   /* corrupt index guard */
+    if (ct == fmi_decode_letter(*bwt)) return bwt;
+    if (bwt == bound) return NULL;
     bwt += dir;
   }
-  return bwt;
 }
 
 
@@ -269,6 +335,7 @@ IndexType FMindex(FMI *f, uchar ct, IndexType k) {
   int direction;
   IndexType fmi, delta=0;
 
+  fmi_check_k(f, k);
   bwt = f->bwt+k;
   if (k<f->bwtlen) c = fmi_decode_letter(*bwt);
   else c=255;
@@ -283,25 +350,24 @@ IndexType FMindex(FMI *f, uchar ct, IndexType k) {
     /* Letter not found if we are at a check point already */
     if (bwt==bwtstop) bwt=NULL;
     else {
-      /* Find the boundary for the search when direction = +1 */
+      /* Find the boundary for the search when direction = +1
+       (indices only, so no pointer ever goes past one-past-the-end) */
       if ( direction>0 ) {
-	bwtstop += size2;
-	if (bwtstop>=f->bwt + f->bwtlen) {
-	  bwtstop=f->bwt + f->bwtlen;
-	  if (k>=f->bwtlen) bwt=bwtstop-1;
-	}
-	bwtstop -=1;
+	IndexType stop = (k & round2) + size2;
+	if (stop > f->bwtlen) stop = f->bwtlen;
+	if (k>=f->bwtlen) bwt = f->bwt + f->bwtlen - 1;
+	bwtstop = f->bwt + stop - 1;
       }
       /* You have to add one to the fmi value if direction < 0 AND ct!=bwt[k] AND a letter is found */
       else delta=1;
 
       if (bwt==bwtstop) bwt=NULL;
-      else bwt = find_closest_letter_with_bound(ct, bwt+direction, direction, bwtstop);
+      else bwt = find_closest_letter_with_bound(f, ct, bwt+direction, direction, bwtstop);
     }
   }
 
   /* If letter is encountered, add proper value */
-  if (bwt) fmi += delta + fmi_bwt2number(ct, bwt, direction);
+  if (bwt) fmi += delta + fmi_bwt2number(f, ct, bwt, direction);
 
   return fmi;
 }
@@ -316,7 +382,7 @@ static IndexType FMindexHere(const FMI *f, uchar *bwt, const uchar c, const Inde
   direction=fmi_direction(k);
 
   // Get number
-  n = fmi_bwt2number(c, bwt, direction);
+  n = fmi_bwt2number(f, c, bwt, direction);
 
   return n + fmi_chpt_value_with_dir(f, k, c, direction);
 }
@@ -328,6 +394,7 @@ IndexType FMindexCurrent(FMI *f, uchar *c, IndexType k) {
   uchar *bwt;
   int n, direction;
 
+  fmi_check_k(f, k);
   // Read letter
   bwt = f->bwt + k;
   *c = fmi_decode_letter(*bwt);
@@ -347,6 +414,7 @@ void FMindexAll(FMI *f, IndexType k, IndexType *fmia) {
   int i, n, nleft, direction;
   IndexType fmi;
 
+  fmi_check_k(f, k);
   bwt = f->bwt+k;
   direction=fmi_direction(k);
   for (i=0;i<f->alen;++i) fmia[i] = size2; // If letter has not been found, count = size2
@@ -360,23 +428,28 @@ void FMindexAll(FMI *f, IndexType k, IndexType *fmia) {
 
   if ( direction>0 && nleft > f->bwtlen-k) nleft = f->bwtlen-k;
 
-  while ( nleft>0 ) {
-    c = fmi_decode_letter(*bwt);
-    if (c==0) break;
-    // k+=direction;  // only for debug
-    // DPRINT("nleft=%d k=%ld dist chkpt=%d c=%d fmi=%ld ",nleft,k,(int)(k-(k&round2)),c,fmia[c] );
-    if ( fmia[c]>=size2 ) {
-      n = fmi_decode_number(*bwt);
-      if (n<255) {           // Letter count found
-	n += fmia[c]-size2+1;
-	if (direction<0) fmia[c] = n;
-	else fmia[c] = -n;
-	nleft -= n;
+  {
+    const uchar *bwt_start = f->bwt;
+    const uchar *bwt_end = f->bwt + f->bwtlen;   /* one past the end */
+    while ( nleft>0 ) {
+      if (bwt < bwt_start || bwt >= bwt_end) {
+        fprintf(stderr, "Error: FM-index scan went past the BWT (the .fmi file is corrupt?)\n");
+        exit(EXIT_FAILURE);
       }
-      else ++fmia[c];  // Counting the number of times the letter returns 255
+      c = fmi_decode_letter(*bwt);
+      if (c==0) break;
+      if ( fmia[c]>=size2 ) {
+        n = fmi_decode_number(*bwt);
+        if (n<255) {           // Letter count found
+          n += fmia[c]-size2+1;
+          if (direction<0) fmia[c] = n;
+          else fmia[c] = -n;
+          nleft -= n;
+        }
+        else ++fmia[c];  // Counting the number of times the letter returns 255
+      }
+      bwt += direction;
     }
-    // DPRINT("fmi=%ld nleft=%d\n",fmia[c],nleft);
-    bwt += direction;
   }
 
   for (i=0;i<f->alen;++i) {

@@ -39,6 +39,7 @@ typedef struct _SI_ {
 void write_BWT_header(BWT *b, FILE *bwtfile);
 BWT *read_BWT(FILE *bwtfile);
 BWT *readIndexes(FILE *fp);
+BWT *readIndexes_mmap(const char *path);
 void get_suffix(FMI *fmi, suffixArray *s, IndexType i, int *iseq, IndexType *pos);
 uchar *retrieve_seq(int snum, BWT *b);
 IndexType InitialSI(FMI *f, uchar ct, IndexType *si);

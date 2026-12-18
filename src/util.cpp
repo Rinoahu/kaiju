@@ -262,13 +262,19 @@ uint64_t lca_from_ids(Config * config, std::unordered_map<uint64_t,unsigned int>
 
 }
 
-void readFMI(std::string fmi_filename, Config * config) {
+void readFMI(std::string fmi_filename, Config * config, bool use_mmap) {
 
-	if(config->verbose) std::cerr << " Reading index from file " << fmi_filename << std::endl;
-	FILE * fp = fopen(fmi_filename.c_str(),"r");
-	if(!fp) { error("Could not open file " + fmi_filename); exit(EXIT_FAILURE); }
-	BWT * b = readIndexes(fp);
-	fclose(fp);
+	if(config->verbose) std::cerr << " Reading index from file " << fmi_filename << (use_mmap ? " (using mmap)" : "") << std::endl;
+	BWT * b;
+	if(use_mmap) {
+		b = readIndexes_mmap(fmi_filename.c_str());
+	} else {
+		FILE * fp = fopen(fmi_filename.c_str(),"r");
+		if(!fp) { error("Could not open file " + fmi_filename); exit(EXIT_FAILURE); }
+		b = readIndexes(fp);
+		fclose(fp);
+		if(!b) { error("Could not read index from file " + fmi_filename); exit(EXIT_FAILURE); }
+	}
 	if(config->debug) fprintf(stderr,"BWT of length %ld has been read with %d sequences, alphabet=%s\n", b->len, b->nseq, b->alphabet);
 	config->bwt = b;
 	config->fmi = b->f;

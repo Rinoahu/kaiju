@@ -811,22 +811,24 @@ void ConsumerThread::ids_from_SI(SI *si) {
 
 		// we can have either  AX1235.1_4567, WP_12345.1_987 (Acc.Ver_taxonid) or 987 (only taxonid) as database names
 		// look for the last occurence of _
-		char * pch = strrchr(config->bwt->s->ids[iseq],'_');
+		char id_buf[256];
+		const char * id_str = get_suffix_id(config->bwt->s, iseq, id_buf);
+		const char * pch = strrchr(id_str,'_');
 		if(pch != NULL)  { //found _, then use number after _
 			id = strtoul(pch+1,NULL,10);
 			if(id == ULONG_MAX) {
-				std::cerr << "Found bad number (out of range error) in database sequence name: " << config->bwt->s->ids[iseq] << std::endl;
+				std::cerr << "Found bad number (out of range error) in database sequence name: " << id_str << std::endl;
 				continue;
 			}
 			// extract db name
 			if(config->verbose && match_dbnames.size() < config->max_match_acc) {
-				match_dbnames.emplace(config->bwt->s->ids[iseq],pch-config->bwt->s->ids[iseq]);
+				match_dbnames.emplace(id_str,pch-id_str);
 			}
 		}
 		else { // no _ found, use the whole database name as taxonid
-			id = strtoul(config->bwt->s->ids[iseq],NULL,10);
+			id = strtoul(id_str,NULL,10);
 			if(id == ULONG_MAX) {
-				std::cerr << "Found bad number (out of range error) in database sequence name: " << config->bwt->s->ids[iseq] << std::endl;
+				std::cerr << "Found bad number (out of range error) in database sequence name: " << id_str << std::endl;
 				continue;
 			}
 		}

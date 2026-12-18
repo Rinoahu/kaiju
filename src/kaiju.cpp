@@ -50,6 +50,17 @@ extern "C" {
 void usage(char *progname);
 
 int main(int argc, char** argv) {
+	// Long option --mmap is not supported by getopt(); strip it before parsing the short options
+	bool use_mmap = false;
+	for (int i = 1; i < argc; ) {
+		if (std::string(argv[i]) == "--mmap") {
+			use_mmap = true;
+			for (int j = i; j < argc - 1; ++j) argv[j] = argv[j + 1];
+			--argc;
+		} else {
+			++i;
+		}
+	}
 
 
 	Config * config = new Config();
@@ -234,7 +245,7 @@ int main(int argc, char** argv) {
 	parseNodesDmp(*nodes,nodes_file);
 	nodes_file.close();
 
-	readFMI(fmi_filename,config);
+	readFMI(fmi_filename,config,use_mmap);
 
 	config->init();
 
@@ -447,6 +458,7 @@ void usage(char *progname) {
 	fprintf(stderr, "   -X            Disable SEG low complexity filter\n");
 	fprintf(stderr, "   -p            Input sequences are protein sequences\n");
 	fprintf(stderr, "   -v            Enable verbose output\n");
+	fprintf(stderr, "   --mmap        Load the database index with mmap() so multiple kaiju processes share the same physical memory pages\n");
 	//fprintf(stderr, "   -d            Enable debug output.\n");
 	exit(EXIT_FAILURE);
 }
